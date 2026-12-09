@@ -4,8 +4,8 @@
 //  1. Two student logins, started through the app's own UI buttons.
 //     Login 1 watches EV302 (on the page); Login 2 watches XX999 (not on it).
 //  2. The two portal windows have separate cookies.
-//  3. The portal page breaks for ~2 s (reads fail, like a slow reload / offline):
-//     monitoring must NOT stop, and must say it is reloading.
+//  3. The visible portal page briefly breaks (reads fail): monitoring must
+//     recover, while the dashboard continues using the hidden background page.
 //  4. The page recovers and a seat opens: Login 1 adds EV302 exactly once;
 //     Login 2 clicks nothing (it never touches a course not on ITS list).
 //  5. Remove Login 2: its portal closes, Login 1 keeps running.
@@ -17,13 +17,15 @@ const { app, BrowserWindow } = require('electron');
 
 const PORTAL = `<!doctype html><html><body><table><tbody>
   <tr><td>Power Electronics</td><td>EV302</td><td>4</td><td>E4</td><td class="left">0</td>
-  <td><button class="f-btn" disabled>Register</button></td><td><button class="drop">Drop</button></td></tr></tbody></table>
+  <td><button class="f-btn" disabled>Register</button></td><td><button class="drop" disabled>Drop</button></td></tr></tbody></table>
 <script>
   window.clicks = 0; window.drops = 0;
   document.addEventListener('click', e => {
     if (e.target.closest('.drop')) { window.drops++; return; }
     const b = e.target.closest('.f-btn'); if (!b || b.textContent !== 'Register' || b.disabled) return;
-    window.clicks++; b.textContent = 'Registering...'; setTimeout(() => { b.textContent = 'Registered'; b.disabled = true; }, 50);
+    window.clicks++; b.textContent = 'Registering...'; setTimeout(() => {
+      b.textContent = 'Registered'; b.disabled = true; b.closest('tr').querySelector('.drop').disabled = false;
+    }, 50);
   });
   // ~1.5 s after load: page "breaks" (no <body>, every read throws) for 2 s,
   // then comes back with a seat open.
@@ -91,9 +93,10 @@ app.whenReady().then(async () => {
 
   // Wait for the state itself, not a fixed time: window load time varies.
   const waitFor = async (expr, ms) => { for (const end = Date.now() + ms; Date.now() < end; await wait(100)) if (await ui(expr)) return true; return false; };
-  await waitFor(`/reloading/i.test(${panel(1)}.querySelector('.monitor-heartbeat').textContent)`, 6000); // page is broken now
+  await wait(2200);
+  await waitFor(`/^Background live/.test(${panel(1)}.querySelector('.monitor-heartbeat').textContent)`, 5000);
   const during = await ui(`({ hb: ${panel(1)}.querySelector('.monitor-heartbeat').textContent, log: ${panel(1)}.querySelector('.monitor-log').textContent })`);
-  ok(/reloading/i.test(during.hb), 'while the portal is broken the heartbeat says it is reloading', during);
+  ok(/^(Background live|Background check reconnecting)/.test(during.hb), 'dashboard keeps displaying background status without a visible-page loader', during);
   ok(!/stopped/i.test(during.log), 'monitoring did NOT stop itself during the outage', during.log);
 
   await waitFor(`/ADDED/.test(${panel(1)}.querySelector('.monitor-log').textContent)`, 8000); // page back, seat opened

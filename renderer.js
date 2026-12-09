@@ -25,7 +25,7 @@ document.addEventListener('DOMContentLoaded', () => {
       id, root, running: false,
       name: $('.account-name'), removeBtn: $('.remove-account'),
       courseList: $('.course-list'), addBtn: $('.add-course'), clearBtn: $('.clear-courses'),
-      startBtn: $('.start-btn'), stopBtn: $('.stop-btn'),
+      startBtn: $('.start-btn'), stopBtn: $('.stop-btn'), refresh: $('.refresh-select'),
       status: $('.monitor-status'), heartbeat: $('.monitor-heartbeat'),
       log: $('.monitor-log'), stateList: $('.monitor-state-list'),
     };
@@ -140,6 +140,7 @@ document.addEventListener('DOMContentLoaded', () => {
     p.addBtn.disabled = running;
     p.clearBtn.disabled = running;
     p.name.disabled = running;
+    p.refresh.disabled = running;
     p.courseList.querySelectorAll('input, .remove-course').forEach(el => { el.disabled = running; });
     renumber(p); // also locks/unlocks the ↑ buttons
     p.root.classList.toggle('running', running);
@@ -153,7 +154,7 @@ document.addEventListener('DOMContentLoaded', () => {
   async function start(p) {
     const entries = getEntries(p);
     if (!entries.length) { setStatus(p, 'Add at least one course code first.', 'warn'); return; }
-    const r = await window.electronAPI.startMonitor({ accountId: p.id, label: label(p), entries });
+    const r = await window.electronAPI.startMonitor({ accountId: p.id, label: label(p), entries, refreshSec: Number(p.refresh.value) || 0 });
     if (r && r.success) {
       setRunning(p, true);
       setStatus(p, `Watching ${entries.length} course(s). Log in as "${label(p)}" in the portal window titled "${label(p)}".`);
@@ -188,7 +189,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   window.electronAPI.onMonitorState((event, data) => {
-    const p = panelFor(data); if (!p || !p.running) return;
+    const p = panelFor(data); if (!p || (!p.running && !data.background)) return;
     p.stateList.innerHTML = '';
     const order = getEntries(p).map(e => e.code);
     const state = data.state || {};
@@ -208,12 +209,26 @@ document.addEventListener('DOMContentLoaded', () => {
       p.stateList.appendChild(li);
     });
     const checked = new Date(data.ts || Date.now()).toLocaleTimeString('en-IN');
-    // Separate line, so the 150 ms heartbeat never hides add/click messages.
-    p.heartbeat.textContent = data.reloading
-      ? `Portal reloading or offline - will resume automatically (${checked})`
-      : data.found === 0
-      ? `Course not on the page yet - open the course list in the portal. (${checked})`
-      : `Live - ${data.found}/${data.total} on page (${checked})`;
+    if (data.background) {
+      p.heartbeat.textContent = data.paused
+        ? `Background check paused - open Course Registration in the portal (${checked})`
+        : data.reloading
+        ? `Background check reconnecting - last result may be stale (${checked})`
+        : !data.coursePage
+        ? `Background page is not Course Registration (${checked})`
+        : data.found === 0
+        ? `Background live - no watched rows found (${checked})`
+        : `Background live - ${data.found}/${data.total} on page (${checked})`;
+    } else {
+      // Separate line, so the 150 ms heartbeat never hides add/click messages.
+      p.heartbeat.textContent = data.refreshing
+        ? `Refreshing portal (${checked})`
+        : data.reloading
+        ? `Portal reloading or offline - will resume automatically (${checked})`
+        : data.found === 0
+        ? `Course not on the page yet - open the course list in the portal. (${checked})`
+        : `Live - ${data.found}/${data.total} on page (${checked})`;
+    }
     p.heartbeat.className = `monitor-heartbeat ${data.found === 0 ? 'status-warn' : 'status-info'}`;
   });
 

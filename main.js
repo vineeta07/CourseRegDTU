@@ -47,6 +47,62 @@ const PAGE_MESSAGES_SCRIPT = `(function(){
     var t=String(e.textContent||'').replace(/\\s+/g,' ').trim();if(t&&t.length<200&&out.indexOf(t)<0)out.push(t);}
   return out.join(' / ').slice(0,250);})()`;
 
+// The selected interval reloads a separate hidden page; the visible portal
+// stays untouched so its loading indicator and registration view remain stable.
+const REFRESH_MIN_SEC = 1, REFRESH_MAX_SEC = 300;
+const CLICK_QUIET_MS = 5000;      // no reload this soon after a Register click
+const INPUT_QUIET_MS = 5000;      // ...or after you typed in the portal
+const RESTORE_WINDOW_MS = 15000;  // how long to keep re-opening sections after a reload
+const BACKGROUND_CLICK_WAIT_MS = 3000;
+const BACKGROUND_PENDING_WAIT_MS = 15000;
+const BACKGROUND_REGISTER_HOLD_MS = 15000;
+// Before a reload: remember which sections are open (their label) and the scroll.
+const CAPTURE_VIEW_SCRIPT = `(function(){
+  function lab(e){return String(e.textContent||'').replace(/\\s+/g,' ').trim().slice(0,80);}
+  var bad=/register|drop|submit|log ?out|sign ?out/i, out=[], els=document.querySelectorAll('[aria-expanded="true"]');
+  for(var i=0;i<els.length;i++){var t=lab(els[i]);if(t&&!bad.test(t)&&out.indexOf(t)<0)out.push(t);}
+  var ds=document.querySelectorAll('details[open]>summary');
+  for(var j=0;j<ds.length;j++){var s=lab(ds[j]);if(s&&!bad.test(s)&&out.indexOf('details:'+s)<0)out.push('details:'+s);}
+  return {labels:out,y:window.scrollY||0};})()`;
+// After a reload: re-open those sections (same label only). Returns how many are still missing.
+function restoreViewScript(labels, y) {
+  return `(function(labels,y){
+  function lab(e){return String(e.textContent||'').replace(/\\s+/g,' ').trim().slice(0,80);}
+  var bad=/register|drop|submit|log ?out|sign ?out/i, left=0;
+  labels.forEach(function(t){
+    if(bad.test(t))return;
+    if(t.indexOf('details:')===0){var s=t.slice(8),ds=document.querySelectorAll('details>summary');
+      for(var j=0;j<ds.length;j++)if(lab(ds[j])===s){ds[j].parentNode.open=true;return;}
+      left++;return;}
+    if([].some.call(document.querySelectorAll('[aria-expanded="true"]'),function(e){return lab(e)===t;}))return;
+    var c=[].filter.call(document.querySelectorAll('[aria-expanded="false"]'),function(e){return lab(e)===t;});
+    if(c.length===1)c[0].click();else left++;
+  });
+  if(!left&&y&&!window.__dtuScrolled){window.__dtuScrolled=1;window.scrollTo(0,y);}
+  return left;})(${JSON.stringify(labels)},${Number(y) || 0})`;
+}
+// Some pages re-fetch data when the window regains focus: nudge between reloads.
+const FOCUS_NUDGE_SCRIPT = 'window.dispatchEvent(new Event("focus"));true';
+
+function isCoursePage(url) {
+  const test = process.env.DTU_TEST_PORTAL_URL;
+  if (test && String(url).startsWith(test)) return true;
+  try { return /\/student\/courseRegistration\b/i.test(new URL(url).pathname); } catch (_) { return false; }
+}
+
+function refreshDebug(acc, event, details) {
+  let coursePage = false;
+  try {
+    const portal = acc && acc.win;
+    const wc = portal && !portal.isDestroyed() ? portal.webContents : null;
+    if (wc && !wc.isDestroyed()) coursePage = isCoursePage(wc.getURL());
+  } catch (_) {}
+  try {
+    const fields = Object.assign({ login: acc ? acc.label : 'unknown', coursePage }, details || {});
+    console.log(`[refresh-debug] ${new Date().toISOString()} ${event} ${JSON.stringify(fields)}`);
+  } catch (_) {}
+}
+
 // Globally unique, so a message from one account's page can never be taken
 // for another account's.
 let nextSessionId = 0;
@@ -58,6 +114,14 @@ function newAccount(id) {
     id,
     label: `Login ${id}`,
     win: null,              // the real browser window the USER logs into
+    backgroundWin: null,
+    backgroundTimer: null,
+    backgroundReadSessionId: 0,
+    backgroundLastFound: null,
+    backgroundReaderFailed: false,
+    backgroundReloadLogged: false,
+    backgroundClickAt: new Map(),
+    backgroundRegisteredAt: new Map(),
     timer: null,
     monitor: null,          // monitor.js state machine
     fails: 0,
@@ -73,6 +137,19 @@ function newAccount(id) {
     lastClickLog: new Map(), // code -> ts, to keep the log short
     addAttempts: new Map(),  // code -> { count, lastAt, lastWarn }
     switchWarned: new Set(), // higher-priority course open in a slot you hold
+    downWarned: false,       // "Portal reloading" was shown
+    debugTickStarted: false,
+    debugTickBlock: null,
+    debugReaderState: 'unknown',
+    debugReaderFound: null,
+    debugMaybeRefreshReached: false,
+    debugLastRefreshSkip: null,
+    refreshMs: 0,            // auto-refresh period, 0 = off
+    lastReloadAt: 0,         // last reload of the page (ours or anyone's): schedules the next
+    autoReloadAt: 0,         // last reload the app itself did
+    lastNudgeAt: 0,
+    lastInputAt: 0,
+    restore: null,           // { labels, y, until } after an auto-refresh
   };
 }
 
@@ -113,12 +190,12 @@ function trustedClick(wc, x, y) {
   wc.sendInputEvent({ type: 'mouseUp', x: px, y: py, button: 'left', clickCount: 1 });
 }
 
-function logClick(acc, code, n) {
+function logClick(acc, code, n, targetWc) {
   const now = Date.now();
-  acc.clickedCodes.set(code, { at: now, reported: false });
+  acc.clickedCodes.set(code, { at: now, reported: false, background: !!targetWc && targetWc === backgroundWebContents(acc) });
   if (n === 1) {
     monitorStatus(acc, 'action', `${code}: Register clicked`);
-    reportButtonAfterClick(acc, code, acc.sessionId);
+    if (!targetWc || targetWc === liveWebContents(acc)) reportButtonAfterClick(acc, code, acc.sessionId);
   } else if (now - (acc.lastClickLog.get(code) || 0) > 3000) monitorStatus(acc, 'action', `${code}: retry ${n}`);
   else return;
   acc.lastClickLog.set(code, now);
@@ -150,13 +227,13 @@ function reportButtonAfterClick(acc, code, sid) {
 // running (e.g. right after a reload). DOM click only: it acts on the exact
 // Register element, so it can never land on a different button. Real mouse clicks
 // are only sent by the watcher, which guards them (see fastWatcherInPage).
-async function attemptAdd(acc, code, slot) {
-  const wc = liveWebContents(acc);
-  if (!wc) return;
+async function attemptAdd(acc, code, slot, targetWc) {
+  const wc = targetWc || liveWebContents(acc);
+  if (!wc || backgroundRegistrationHeld(acc, code)) return false;
   const rec = acc.addAttempts.get(code) || { count: 0, lastAt: 0, lastWarn: 0 };
-  if (Date.now() - rec.lastAt < ADD_RETRY_MS) return;
+  if (Date.now() - rec.lastAt < ADD_RETRY_MS) return false;
   // Same limit as the watcher: a few clicks per opening, then wait 30 s.
-  if (rec.count >= MAX_CLICKS_PER_OPENING) { if (Date.now() - rec.lastAt < 30000) return; rec.count = 0; }
+  if (rec.count >= MAX_CLICKS_PER_OPENING) { if (Date.now() - rec.lastAt < 30000) return false; rec.count = 0; }
   rec.count++; rec.lastAt = Date.now();
   acc.addAttempts.set(code, rec);
 
@@ -164,15 +241,30 @@ async function attemptAdd(acc, code, slot) {
 
   if (!res || !res.found) {
     rec.lastAt = 0; rec.count--; // nothing was clicked, so retry on the next tick
-    if (res && res.added) return;
-    if (Date.now() - rec.lastWarn < 10000) return;
+    if (res && res.added) return false;
+    if (Date.now() - rec.lastWarn < 10000) return false;
     rec.lastWarn = Date.now();
     monitorStatus(acc, 'warn', `${code}: Register button not found`);
     console.log(`[${acc.label}][${code}] Register not found`, JSON.stringify(res)); // details in the terminal only
-    return;
+    return false;
   }
-  if (res.disabled) return;
-  logClick(acc, code, rec.count);
+  if (res.disabled) return false;
+  logClick(acc, code, rec.count, targetWc);
+  if (targetWc && targetWc === backgroundWebContents(acc)) {
+    const sessionId = acc.sessionId;
+    setTimeout(async () => {
+      if (!acc.timer || acc.sessionId !== sessionId || backgroundWebContents(acc) !== targetWc) return;
+      try {
+        const located = await targetWc.executeJavaScript(buildAddCourseScript(code, slot, 'locate'), true);
+        if (!located || !located.found || located.disabled || located.covered) return;
+        trustedClick(targetWc, located.x, located.y);
+        refreshDebug(acc, 'background trusted Register fallback', { course: code });
+      } catch (e) {
+        refreshDebug(acc, 'background trusted Register fallback failed', { errorName: e && e.name || 'Error' });
+      }
+    }, FIRST_FALLBACK_MS);
+  }
+  return true;
 }
 
 function configuredFor(acc, code) {
@@ -181,10 +273,12 @@ function configuredFor(acc, code) {
 
 async function installFastWatcher(acc) {
   const wc = liveWebContents(acc);
-  if (!wc || !acc.monitor) return false;
+  if (!wc || !acc.monitor || acc.backgroundClickAt.size) return false;
+  const entries = acc.entries.filter(e => !backgroundRegistrationHeld(acc, e.code));
+  if (!entries.length) return false;
   try {
     const r = await wc.executeJavaScriptInIsolatedWorld(WATCHER_WORLD_ID,
-      [{ code: buildFastWatcherScript(acc.entries, acc.sessionId, ADD_RETRY_MS, FIRST_FALLBACK_MS) }], true);
+      [{ code: buildFastWatcherScript(entries, acc.sessionId, ADD_RETRY_MS, FIRST_FALLBACK_MS) }], true);
     acc.watcherAlive = !!(r && r.installed);
   } catch (_) { acc.watcherAlive = false; }
   return acc.watcherAlive;
@@ -192,7 +286,7 @@ async function installFastWatcher(acc) {
 
 async function fastWatcherAlive(acc) {
   const wc = liveWebContents(acc);
-  if (!wc) return false;
+  if (!wc || acc.backgroundClickAt.size) return false;
   try {
     return !!(await wc.executeJavaScriptInIsolatedWorld(WATCHER_WORLD_ID,
       [{ code: '!!(window.__dtuFast&&window.__dtuFast.sid===' + acc.sessionId + ')' }], true));
@@ -283,16 +377,30 @@ function createMonitorWindow(acc) {
   });
   const portal = acc.win;
   const wc = portal.webContents;
+  wc.on('did-start-loading', () => refreshDebug(acc, 'did-start-loading'));
+  wc.on('did-finish-load', () => refreshDebug(acc, 'did-finish-load'));
+  wc.on('did-fail-load', (_event, errorCode, _description, failedUrl, isMainFrame) => {
+    if (isMainFrame) refreshDebug(acc, 'did-fail-load', { errorCode, coursePage: isCoursePage(failedUrl) });
+  });
+  wc.on('did-navigate', (_event, url, httpResponseCode) => {
+    refreshDebug(acc, 'did-navigate', { httpResponseCode, coursePage: isCoursePage(url) });
+  });
   // Keep our title, so it is always clear which student this window belongs to.
   portal.on('page-title-updated', e => { e.preventDefault(); portal.setTitle(portalTitle(acc)); });
   wc.on('console-message', (...args) => onConsoleMessage(acc, ...args));
+  // Typing in the portal (e.g. logging in) holds off the auto-refresh.
+  wc.on('before-input-event', () => { acc.lastInputAt = Date.now(); });
   // A full reload wipes the watcher; put it back as soon as the DOM exists.
   wc.on('did-start-navigation', (e, url, isInPlace, isMainFrame) => {
     // Only a full main-frame navigation wipes the watcher. Iframe and in-page
     // (SPA) navigations must not, or the poll would click alongside it.
     const mainFrame = e && typeof e.isMainFrame === 'boolean' ? e.isMainFrame : isMainFrame === true;
     const sameDoc = e && typeof e.isSameDocument === 'boolean' ? e.isSameDocument : isInPlace === true;
-    if (mainFrame && !sameDoc) acc.watcherAlive = false;
+    if (mainFrame && !sameDoc) {
+      refreshDebug(acc, 'did-start-navigation', { coursePage: isCoursePage(url) });
+      acc.watcherAlive = false;
+      acc.lastReloadAt = Date.now();
+    }
   });
   wc.on('dom-ready', () => {
     wc.executeJavaScript(KEEP_VISIBLE_SCRIPT, true).catch(() => {});
@@ -307,6 +415,294 @@ function createMonitorWindow(acc) {
   });
   // Test hook only (selftest/e2e.electron.js); normal runs always use the real portal.
   portal.loadURL(process.env.DTU_TEST_PORTAL_URL || PORTAL_URL);
+}
+
+function backgroundWebContents(acc) {
+  const portal = acc.backgroundWin;
+  return portal && !portal.isDestroyed() && !portal.webContents.isDestroyed() ? portal.webContents : null;
+}
+
+function sendBackgroundState(acc, details) {
+  send('monitor-state', Object.assign({
+    accountId: acc.id,
+    state: acc.monitor ? acc.monitor.getState() : {},
+    found: 0,
+    total: acc.codes.length,
+    ts: Date.now(),
+    background: true,
+  }, details || {}));
+}
+
+function backgroundStateFor(acc, readings) {
+  const state = acc.monitor ? acc.monitor.getState() : {};
+  for (const code of acc.codes) {
+    const reading = (readings || []).find(r => r && String(r.code).toUpperCase() === code);
+    if (!reading || reading.found === false) {
+      state[code] = Object.assign({}, state[code], { status: 'unknown', seats: 0, button: 'not found' });
+    }
+  }
+  return state;
+}
+
+function backgroundClickActive(acc, code, now = Date.now()) {
+  const action = acc.backgroundClickAt.get(code);
+  if (!action) return false;
+  const waitMs = action.pending ? BACKGROUND_PENDING_WAIT_MS : BACKGROUND_CLICK_WAIT_MS;
+  if (now - action.at < waitMs) return true;
+  acc.backgroundClickAt.delete(code);
+  return false;
+}
+
+function backgroundRegistrationHeld(acc, code, now = Date.now()) {
+  const at = acc.backgroundRegisteredAt.get(code);
+  if (!at) return false;
+  if (now - at < BACKGROUND_REGISTER_HOLD_MS) return true;
+  acc.backgroundRegisteredAt.delete(code);
+  return false;
+}
+
+async function expandBackgroundSlot(acc, wc, slot) {
+  if (!slot) return false;
+  for (const label of [`Slot ${slot}`, slot]) {
+    try {
+      if (await wc.executeJavaScript(restoreViewScript([label], 0), true) === 0) return true;
+    } catch (e) {
+      refreshDebug(acc, 'background slot expansion failed', { errorName: e && e.name || 'Error' });
+      return false;
+    }
+  }
+  refreshDebug(acc, 'background slot header not found', { slot });
+  return false;
+}
+
+async function pauseVisibleFastWatcher(acc) {
+  if (!acc.watcherAlive) return;
+  const visible = liveWebContents(acc);
+  if (visible) {
+    try {
+      await visible.executeJavaScriptInIsolatedWorld(WATCHER_WORLD_ID, [{ code: STOP_FAST_WATCHER_SCRIPT }]);
+    } catch (e) {
+      refreshDebug(acc, 'visible watcher pause failed', { errorName: e && e.name || 'Error' });
+    }
+  }
+  acc.watcherAlive = false;
+}
+
+function hasActiveBackgroundClick(acc) {
+  for (const code of acc.backgroundClickAt.keys()) {
+    if (backgroundClickActive(acc, code)) return true;
+  }
+  return false;
+}
+
+function scheduleBackgroundReload(acc, delay) {
+  if (acc.backgroundTimer) clearTimeout(acc.backgroundTimer);
+  acc.backgroundTimer = null;
+  if (!acc.timer || !acc.refreshMs || !backgroundWebContents(acc)) return;
+  const sessionId = acc.sessionId;
+  acc.backgroundTimer = setTimeout(() => {
+    acc.backgroundTimer = null;
+    if (!acc.timer || acc.sessionId !== sessionId) return;
+    const wc = backgroundWebContents(acc);
+    const visible = liveWebContents(acc);
+    if (!wc || !visible) return;
+    if (!isCoursePage(visible.getURL())) {
+      sendBackgroundState(acc, { state: backgroundStateFor(acc, []), coursePage: false, paused: true });
+      scheduleBackgroundReload(acc, Math.max(acc.refreshMs, 1000));
+      return;
+    }
+    if (!isCoursePage(wc.getURL())) {
+      wc.loadURL(process.env.DTU_TEST_PORTAL_URL || PORTAL_URL).catch(() => {
+        sendBackgroundState(acc, { state: backgroundStateFor(acc, []), coursePage: false, reloading: true });
+        scheduleBackgroundReload(acc, Math.max(acc.refreshMs, 5000));
+      });
+      return;
+    }
+    if (wc.isLoading()) {
+      scheduleBackgroundReload(acc, 250);
+      return;
+    }
+    if (hasActiveBackgroundClick(acc)) {
+      readBackgroundPage(acc);
+      return;
+    }
+    if (!acc.backgroundReloadLogged) {
+      refreshDebug(acc, 'background reload invoked', { refreshMs: acc.refreshMs });
+      acc.backgroundReloadLogged = true;
+    }
+    wc.reload();
+  }, Math.max(0, delay));
+}
+
+async function readBackgroundPage(acc) {
+  const wc = backgroundWebContents(acc);
+  const visible = liveWebContents(acc);
+  const sessionId = acc.sessionId;
+  if (!acc.timer || !wc || !visible || acc.backgroundReadSessionId === sessionId) return;
+  if (!isCoursePage(visible.getURL())) {
+    sendBackgroundState(acc, { state: backgroundStateFor(acc, []), coursePage: false, paused: true });
+    scheduleBackgroundReload(acc, Math.max(acc.refreshMs, 1000));
+    return;
+  }
+  acc.backgroundReadSessionId = sessionId;
+  try {
+    const readings = await wc.executeJavaScript(acc.reader, true);
+    if (!acc.timer || acc.sessionId !== sessionId || acc.backgroundWin === null) return;
+    const found = (readings || []).filter(r => r && r.found).length;
+    acc.monitor.update(readings || []);
+    await registerBackgroundAvailability(acc, readings || [], wc);
+    const coursePage = isCoursePage(wc.getURL());
+    if (!coursePage) {
+      refreshDebug(acc, 'background page is not course registration');
+    } else if (acc.backgroundReaderFailed || acc.backgroundLastFound !== found) {
+      refreshDebug(acc, 'background reader success', { found, total: acc.codes.length });
+    }
+    acc.backgroundReaderFailed = !coursePage;
+    acc.backgroundLastFound = found;
+    sendBackgroundState(acc, { state: backgroundStateFor(acc, readings), found, coursePage, reloading: false });
+  } catch (e) {
+    if (!acc.timer || acc.sessionId !== sessionId) return;
+    if (!acc.backgroundReaderFailed) {
+      refreshDebug(acc, 'background reader failure', { errorName: e && e.name || 'Error' });
+    }
+    acc.backgroundReaderFailed = true;
+    acc.backgroundReloadLogged = false;
+    sendBackgroundState(acc, { state: backgroundStateFor(acc, []), coursePage: isCoursePage(wc.getURL()), reloading: true });
+  } finally {
+    if (acc.backgroundReadSessionId === sessionId) {
+      acc.backgroundReadSessionId = 0;
+      scheduleBackgroundReload(acc, acc.backgroundReaderFailed ? Math.max(acc.refreshMs, 5000) : acc.refreshMs);
+    }
+  }
+}
+
+async function registerBackgroundAvailability(acc, readings, wc) {
+  const blocked = new Set(blockedByLowerPriority(readings).map(r => r.code));
+  const slotTaken = new Set();
+  for (const reading of readings) {
+    if (!reading || reading.found === false) continue;
+    const code = String(reading.code || '').toUpperCase();
+    if (reading.added) {
+      acc.backgroundClickAt.delete(code);
+      acc.backgroundRegisteredAt.set(code, Date.now());
+      await pauseVisibleFastWatcher(acc);
+      if (acc.clickedCodes.delete(code)) monitorStatus(acc, 'good', `${code}: ADDED ✓`);
+      acc.addAttempts.delete(code);
+      continue;
+    }
+    if (reading.full) {
+      acc.addAttempts.delete(code);
+      acc.backgroundClickAt.delete(code);
+    }
+    if (reading.pending) {
+      const action = acc.backgroundClickAt.get(code);
+      const click = acc.clickedCodes.get(code);
+      if (click && click.background && !click.reported && Date.now() - click.at >= BACKGROUND_PENDING_WAIT_MS) {
+        click.reported = true;
+        monitorStatus(acc, 'warn', `${code}: background registration is still pending`);
+      }
+      if (action && Date.now() - action.at >= BACKGROUND_PENDING_WAIT_MS) {
+        acc.backgroundClickAt.delete(code);
+      } else if (action) action.pending = true;
+      continue;
+    }
+    if (backgroundRegistrationHeld(acc, code)) continue;
+    if (classify(reading) !== 'available') {
+      const click = acc.clickedCodes.get(code);
+      if (click && click.background && !click.reported && Date.now() - click.at > NOT_ADDED_AFTER_MS) {
+        click.reported = true;
+        monitorStatus(acc, 'warn', `${code}: background Register not confirmed (${reading.button || '?'})`);
+      }
+      continue;
+    }
+
+    const slot = String(reading.slot || '').toUpperCase();
+    if (slot && slotTaken.has(slot)) continue;
+    if (slot) slotTaken.add(slot);
+    const configured = configuredFor(acc, code);
+    if (!configured || blocked.has(code)) continue;
+    const readSlot = String(reading.slot || '').trim().toUpperCase();
+    if (configured.slot && readSlot && configured.slot !== readSlot) continue;
+
+    const now = Date.now();
+    if (backgroundClickActive(acc, code, now)) continue;
+    const recentClick = acc.clickedCodes.get(code);
+    if (recentClick && now - recentClick.at < NOT_ADDED_AFTER_MS) continue;
+
+    await pauseVisibleFastWatcher(acc);
+    if (slot) await expandBackgroundSlot(acc, wc, slot);
+    acc.backgroundClickAt.set(code, { at: now, pending: false });
+    try {
+      const clicked = await attemptAdd(acc, configured.code, configured.slot, wc);
+      if (!clicked) acc.backgroundClickAt.delete(code);
+    } catch (e) {
+      acc.backgroundClickAt.delete(code);
+      monitorStatus(acc, 'warn', `${code}: background Register attempt failed (${e && e.name || 'Error'})`);
+    }
+  }
+}
+
+function createBackgroundMonitorWindow(acc) {
+  if (backgroundWebContents(acc) || !acc.refreshMs) return;
+  const background = new BrowserWindow({
+    show: false,
+    skipTaskbar: true,
+    width: 1150,
+    height: 880,
+    title: 'Background course status',
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      partition: partitionFor(acc.id),
+      backgroundThrottling: false,
+    },
+  });
+  acc.backgroundWin = background;
+  background.webContents.on('did-finish-load', async () => {
+    try { await background.webContents.executeJavaScript(KEEP_VISIBLE_SCRIPT, true); }
+    catch (e) { refreshDebug(acc, 'background visibility setup failed', { errorName: e && e.name || 'Error' }); }
+    await readBackgroundPage(acc);
+  });
+  background.webContents.on('did-fail-load', (_event, errorCode, _description, _url, isMainFrame) => {
+    if (!isMainFrame || !acc.timer) return;
+    if (!acc.backgroundReaderFailed) {
+      refreshDebug(acc, 'background navigation failed', { errorCode });
+    }
+    acc.backgroundReaderFailed = true;
+    acc.backgroundReloadLogged = false;
+    sendBackgroundState(acc, { state: backgroundStateFor(acc, []), coursePage: false, reloading: true });
+    scheduleBackgroundReload(acc, Math.max(acc.refreshMs, 5000));
+  });
+  background.on('closed', () => {
+    if (acc.backgroundWin !== background) return;
+    acc.backgroundWin = null;
+    if (acc.timer && acc.refreshMs) {
+      monitorStatus(acc, 'warn', 'Background status page closed - reopening');
+      sendBackgroundState(acc, { state: backgroundStateFor(acc, []), coursePage: false, reloading: true });
+      if (acc.backgroundTimer) clearTimeout(acc.backgroundTimer);
+      acc.backgroundTimer = setTimeout(() => {
+        acc.backgroundTimer = null;
+        if (acc.timer && !backgroundWebContents(acc)) createBackgroundMonitorWindow(acc);
+      }, 1000);
+    }
+  });
+  sendBackgroundState(acc, { state: backgroundStateFor(acc, []), coursePage: false, reloading: true });
+  background.loadURL(process.env.DTU_TEST_PORTAL_URL || PORTAL_URL).catch(() => {
+    if (acc.backgroundWin !== background || !acc.timer) return;
+    sendBackgroundState(acc, { coursePage: false, reloading: true });
+    scheduleBackgroundReload(acc, Math.max(acc.refreshMs, 5000));
+  });
+}
+
+function stopBackgroundMonitor(acc) {
+  if (acc.backgroundTimer) clearTimeout(acc.backgroundTimer);
+  acc.backgroundTimer = null;
+  acc.backgroundReadSessionId = 0;
+  acc.backgroundClickAt.clear();
+  acc.backgroundRegisteredAt.clear();
+  const background = acc.backgroundWin;
+  acc.backgroundWin = null;
+  if (background && !background.isDestroyed()) background.destroy();
 }
 
 // Only one copy of the app may run.
@@ -329,6 +725,7 @@ app.on('activate', () => {
 
 function stopMonitor(acc) {
   if (acc.timer) { clearInterval(acc.timer); acc.timer = null; }
+  stopBackgroundMonitor(acc);
   acc.sessionId = ++nextSessionId; // invalidates any message still in flight
   const wc = liveWebContents(acc);
   if (wc) wc.executeJavaScriptInIsolatedWorld(WATCHER_WORLD_ID, [{ code: STOP_FAST_WATCHER_SCRIPT }]).catch(() => {});
@@ -344,14 +741,32 @@ function stopMonitor(acc) {
   acc.lastClickLog = new Map();
   acc.switchWarned = new Set();
   acc.watcherAlive = false;
+  acc.restore = null;
+  acc.downWarned = false;
   send('monitor-stopped', { accountId: acc.id });
   return { success: true };
 }
 
 async function monitorTick(acc) {
-  if (acc.checkInProgress || !liveWebContents(acc)) return;
+  if (!acc.debugTickStarted) {
+    refreshDebug(acc, 'monitorTick started');
+    acc.debugTickStarted = true;
+  }
+  if (acc.checkInProgress || !liveWebContents(acc)) {
+    const reason = acc.checkInProgress ? 'already-running' : 'no-live-webcontents';
+    if (acc.debugTickBlock !== reason) refreshDebug(acc, 'monitorTick blocked', { reason });
+    acc.debugTickBlock = reason;
+    return;
+  }
   const checkMonitor = acc.monitor;
-  if (!checkMonitor || !acc.reader) return;
+  if (!checkMonitor || !acc.reader) {
+    const reason = !checkMonitor ? 'no-monitor' : 'no-reader';
+    if (acc.debugTickBlock !== reason) refreshDebug(acc, 'monitorTick blocked', { reason });
+    acc.debugTickBlock = reason;
+    return;
+  }
+  if (acc.debugTickBlock) refreshDebug(acc, 'monitorTick resumed', { previousReason: acc.debugTickBlock });
+  acc.debugTickBlock = null;
   acc.checkInProgress = true;
   const currentGeneration = acc.generation;
   try {
@@ -362,24 +777,55 @@ async function monitorTick(acc) {
     }
 
     let readings;
-    const wasDown = acc.fails >= MONITOR_MAX_FAILS;
+    const refreshing = acc.autoReloadAt > 0 && Date.now() - acc.autoReloadAt < RESTORE_WINDOW_MS;
     try {
       readings = await acc.win.webContents.executeJavaScript(acc.reader, true);
       acc.fails = 0;
     } catch (e) {
+      acc.fails++;
+      if (acc.debugReaderState !== 'failed' || acc.fails === MONITOR_MAX_FAILS) {
+        refreshDebug(acc, 'reader failure', { consecutiveFailures: acc.fails });
+      }
+      acc.debugReaderState = 'failed';
+      acc.debugMaybeRefreshReached = false;
+      acc.debugLastRefreshSkip = null;
       // Page reloading / navigating / network blip. Never give up on our own:
       // a slow reload must not silently end monitoring. Keep retrying and say so.
-      acc.fails++;
-      if (acc.fails === MONITOR_MAX_FAILS) monitorStatus(acc, 'warn', 'Portal reloading - waiting');
-      send('monitor-state', { accountId: acc.id, state: checkMonitor.getState(), found: 0, total: acc.codes.length, ts: Date.now(), reloading: true });
+      // (Our own auto-refresh is expected: only warn if it takes too long.)
+      if (acc.fails >= MONITOR_MAX_FAILS && !refreshing && !acc.downWarned) {
+        acc.downWarned = true;
+        monitorStatus(acc, 'warn', 'Portal reloading - waiting');
+      }
+      if (!acc.refreshMs) {
+        send('monitor-state', { accountId: acc.id, state: checkMonitor.getState(), found: 0, total: acc.codes.length, ts: Date.now(), reloading: !refreshing, refreshing });
+      }
       return;
     }
-    if (wasDown) monitorStatus(acc, 'info', 'Portal back');
+    if (acc.downWarned) { acc.downWarned = false; monitorStatus(acc, 'info', 'Portal back'); }
     if (acc.monitor !== checkMonitor || acc.generation !== currentGeneration) return;
 
     const alerts = checkMonitor.update(readings);
     const found = (readings || []).filter(r => r && r.found).length;
-    send('monitor-state', { accountId: acc.id, state: checkMonitor.getState(), found, total: acc.codes.length, ts: Date.now() });
+    if (acc.debugReaderState !== 'ok' || acc.debugReaderFound !== found) {
+      refreshDebug(acc, 'reader success', { found, total: acc.codes.length });
+    }
+    acc.debugReaderState = 'ok';
+    acc.debugReaderFound = found;
+
+    // After an auto-refresh, re-open the sections that were open before.
+    // Once courses are back on the page, give missing sections 3 s more at most.
+    if (acc.restore) {
+      if (found && !acc.restore.seenAt) acc.restore.seenAt = Date.now();
+      if (Date.now() > acc.restore.until || (acc.restore.seenAt && Date.now() - acc.restore.seenAt > 3000)) acc.restore = null;
+      else {
+        let left = 1;
+        try { left = await acc.win.webContents.executeJavaScript(restoreViewScript(acc.restore.labels, acc.restore.y), true); } catch (_) {}
+        if (left === 0) acc.restore = null;
+      }
+    }
+    if (!acc.refreshMs) {
+      send('monitor-state', { accountId: acc.id, state: checkMonitor.getState(), found, total: acc.codes.length, ts: Date.now(), refreshing: refreshing && found === 0 });
+    }
     for (const a of alerts) monitorStatus(acc, 'info', `${a.code}: ${a.seats} seat open`);
 
     // Readings come in priority order (the order of the course list).
@@ -398,12 +844,14 @@ async function monitorTick(acc) {
         // flight: the portal refused it. Say what the row and page show.
         const click = acc.clickedCodes.get(reading.code);
         const waited = click ? Date.now() - click.at : 0;
-        if (click && !click.reported && !reading.added && (reading.pending ? waited > 15000 : waited > NOT_ADDED_AFTER_MS)) {
+        if (click && !click.background && !click.reported && !reading.added && (reading.pending ? waited > 15000 : waited > NOT_ADDED_AFTER_MS)) {
           click.reported = true;
           let msg = '';
           try { msg = await acc.win.webContents.executeJavaScript(PAGE_MESSAGES_SCRIPT, true); } catch (_) {}
           monitorStatus(acc, 'warn', `${reading.code}: NOT added (${reading.button || '?'})` + (msg ? ` - ${msg}` : ''));
         }
+        if (reading.added) acc.backgroundClickAt.delete(reading.code);
+        if (reading.added) acc.backgroundRegisteredAt.set(reading.code, Date.now());
         if (reading.added && acc.clickedCodes.delete(reading.code)) monitorStatus(acc, 'good', `${reading.code}: ADDED ✓`);
         if (reading.added || reading.full) acc.addAttempts.delete(reading.code); // opening over
         if (reading.full || reading.added) checkMonitor.resetCode(reading.code);
@@ -412,6 +860,8 @@ async function monitorTick(acc) {
       // The watcher already clicks within ~1 ms of the button appearing; the
       // poll only clicks when the watcher is missing (page mid-reload).
       if (acc.watcherAlive) continue;
+      if (backgroundClickActive(acc, reading.code)) continue;
+      if (backgroundRegistrationHeld(acc, reading.code)) continue;
       const configured = configuredFor(acc, reading.code);
       if (!configured) continue;
       const readSlot = String(reading.slot || '').trim().toUpperCase();
@@ -423,8 +873,23 @@ async function monitorTick(acc) {
         monitorStatus(acc, 'warn', `${reading.code}: add error: ${e && e.message}`);
       }
     }
+    if (acc.generation === currentGeneration) await maybeRefresh(acc, readings || [], found);
   } finally {
     acc.checkInProgress = false;
+  }
+}
+
+// Keep the visible portal page static. Fresh dashboard readings come from the
+// separate authenticated background window.
+async function maybeRefresh(acc, readings, found) {
+  if (!acc.debugMaybeRefreshReached) {
+    refreshDebug(acc, 'maybeRefresh reached', { found, total: acc.codes.length, refreshMs: acc.refreshMs });
+    acc.debugMaybeRefreshReached = true;
+  }
+  const reason = acc.refreshMs ? 'visible-page-kept-static-background-check-enabled' : 'refresh-disabled';
+  if (acc.debugLastRefreshSkip !== reason) {
+    refreshDebug(acc, 'refresh skipped', { reason });
+    acc.debugLastRefreshSkip = reason;
   }
 }
 
@@ -471,6 +936,23 @@ ipcMain.handle('start-monitor', async (event, data) => {
   acc.lastClickLog = new Map();
   acc.watcherAlive = false;
   acc.tickCount = 0;
+  acc.debugTickStarted = false;
+  acc.debugTickBlock = null;
+  acc.debugReaderState = 'unknown';
+  acc.debugReaderFound = null;
+  acc.debugMaybeRefreshReached = false;
+  acc.debugLastRefreshSkip = null;
+  const sec = Number(data && data.refreshSec) || 0;
+  acc.refreshMs = sec > 0 ? Math.min(REFRESH_MAX_SEC, Math.max(REFRESH_MIN_SEC, sec)) * 1000 : 0;
+  acc.lastReloadAt = Date.now();
+  acc.autoReloadAt = 0;
+  acc.restore = null;
+  acc.downWarned = false;
+  acc.backgroundLastFound = null;
+  acc.backgroundReaderFailed = false;
+  acc.backgroundReloadLogged = false;
+  acc.backgroundClickAt = new Map();
+  acc.backgroundRegisteredAt = new Map();
 
   // Open a real browser window and let the USER log in and pass any security
   // check themselves.
@@ -484,7 +966,8 @@ ipcMain.handle('start-monitor', async (event, data) => {
   }
 
   acc.timer = setInterval(() => monitorTick(acc), MONITOR_INTERVAL_MS);
-  monitorStatus(acc, 'info', `Watching ${codes.join(', ')}`);
+  if (acc.refreshMs) createBackgroundMonitorWindow(acc);
+  monitorStatus(acc, 'info', `Watching ${codes.join(', ')}` + (acc.refreshMs ? ` - background check every ${acc.refreshMs / 1000} s` : ' - background check off'));
   // Two logins on the same course race each other for the same seat.
   for (const other of accounts.values()) {
     if (other === acc || !other.timer) continue;

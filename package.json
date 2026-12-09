@@ -17,7 +17,8 @@
     "selftest:monitor": "node selftest/monitor.run.js",
     "selftest:dom": "node scripts/start.js selftest/dom.electron.js",
     "selftest:e2e": "node scripts/start.js selftest/e2e.electron.js",
-    "test": "npm run selftest:monitor && npm run selftest:dom && npm run selftest:e2e"
+    "selftest:refresh": "node scripts/start.js selftest/refresh.electron.js",
+    "test": "npm run selftest:monitor && npm run selftest:dom && npm run selftest:e2e && npm run selftest:refresh"
   },
   "build": {
     "appId": "com.saksham.coureregdtu",

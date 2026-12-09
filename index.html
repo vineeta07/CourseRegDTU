@@ -14,7 +14,7 @@
     <div id="error-area" class="hidden"></div>
 
     <div class="card" id="monitor-card">
-      <h2>Seat Monitor — new portal (/register/)</h2>
+      <h2>Seat Monitor — Course Registration</h2>
       <p class="hint">
         Each panel below is <b>one student login</b> with its own portal window and
         its own cookies, so logins never mix. Press <b>Start Monitoring</b>, then
@@ -22,13 +22,12 @@
         name) and go to <b>Course Registration</b>.
       </p>
       <p class="hint">
-        The moment a listed course shows a seat, its <b>+ Add</b> button is clicked
-        in that login's portal. Only the courses listed for that login are touched.
-        Courses marked <b>Added</b> or <b>Drop</b> are skipped, and the final
-        <b>Submit</b> button is never clicked.
+        The portal page is refreshed on a timer so new seats show up. The moment a
+        listed course has a seat, its <b>Register</b> button is clicked. Only the
+        courses listed for that login are touched. <b>Drop</b> is never clicked.
       </p>
       <p class="hint">
-        Portal windows can be hidden, minimised or covered. Keep the laptop awake.
+        Keep the portal window open (covered is fine, not minimised). Keep the laptop awake.
       </p>
       <div id="accounts"></div>
       <button id="add-account" class="small-btn" type="button">+ Add another student login</button>
@@ -46,6 +45,15 @@
       <button class="small-btn add-course" type="button">Add course</button>
       <button class="small-btn clear-courses" type="button">Clear all courses</button>
       <div class="automation-controls" style="margin-top:12px;">
+        <label class="refresh-label">Check latest in background every
+          <select class="refresh-select" aria-label="Check latest in background every">
+            <option value="1" selected>1 s</option>
+            <option value="15">15 s</option>
+            <option value="30">30 s</option>
+            <option value="60">60 s</option>
+            <option value="0">Off</option>
+          </select>
+        </label>
         <button class="start-btn" type="button">Start Monitoring</button>
         <button class="stop-btn hidden" type="button">Stop Monitoring</button>
       </div>
