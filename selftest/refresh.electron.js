@@ -1,7 +1,7 @@
 // selftest/refresh.electron.js
 //
-// The hidden portal page reads fresh rows and clicks only its configured
-// course's exact Register button while the visible page stays untouched.
+// The hidden page polls quickly; confirmed registration refreshes the visible
+// portal so its official course table catches up.
 //
 // Run:  npm run selftest:refresh
 
@@ -68,17 +68,15 @@ server.listen(0, '127.0.0.1', () => {
     const P = `document.querySelector('.account-card[data-account-id="1"]')`;
     const waitFor = async (fn, ms) => { for (const end = Date.now() + ms; Date.now() < end; await wait(100)) if (await fn()) return true; return false; };
 
-    const def = await ui(`${P}.querySelector('.refresh-select').value`);
-    ok(def === '1', 'background check defaults to every 1 s', def);
+    const hasIntervalControl = await ui(`${P}.querySelector('.refresh-select') !== null`);
+    ok(!hasIntervalControl, 'background interval is fixed; no slower/off selector is exposed', hasIntervalControl);
 
     await ui(`(() => {
-      const s = ${P}.querySelector('.refresh-select');
       ${P}.querySelector('.course-list input').value = 'EV302';
       ${P}.querySelector('.start-btn').click();
     })()`);
     await wait(300);
-    const locked = await ui(`${P}.querySelector('.refresh-select').disabled`);
-    ok(locked, 'refresh setting is locked while monitoring', locked);
+    ok(await ui(`${P}.querySelector('.stop-btn').classList.contains('hidden') === false`), 'monitor starts without an interval setting');
 
     const portal = () => BrowserWindow.getAllWindows().find(w => w !== main && !w.isDestroyed() && w.getTitle().startsWith('Login 1'));
     const background = () => BrowserWindow.getAllWindows().find(w => w !== main && !w.isDestroyed() && w.getTitle() === 'Background course status');
@@ -90,6 +88,9 @@ server.listen(0, '127.0.0.1', () => {
       if (isMainFrame) visibleNavigations++;
     });
     ok(!!bg && !bg.isVisible(), 'background portal window stays hidden', !!bg && bg.isVisible());
+    const sectionExpanded = await waitFor(async () =>
+      bg.webContents.executeJavaScript(`document.querySelector('#hdr').getAttribute('aria-expanded') === 'true'`, true), 5000);
+    ok(sectionExpanded, 'background page expands collapsed course slots before reading rows');
 
     const freshState = await waitFor(async () => {
       const state = await ui(`${P}.querySelector('.monitor-state-list').textContent`);
@@ -104,9 +105,10 @@ server.listen(0, '127.0.0.1', () => {
 
     const before = srv.loads;
     await wait(1500);
-    ok(srv.loads > before, 'background page keeps checking', { before, now: srv.loads });
+    ok(srv.loads > before, 'background page continues its fixed fast polling', { before, now: srv.loads });
     ok(srv.regClicks === 1, 'stale visible page does not trigger a duplicate Register click', srv.regClicks);
-    ok(visibleNavigations === 0, 'visible portal page does not navigate while background checks run', visibleNavigations);
+    ok(visibleNavigations === 1, 'visible portal reloads once after registration is confirmed', visibleNavigations);
+    ok(await pw.webContents.executeJavaScript("document.querySelector('tr').classList.contains('green')", true), 'visible portal shows the registered state after reload');
     ok(/Background live/.test(await ui(`${P}.querySelector('.monitor-heartbeat').textContent`)), 'interface labels the result as a background check');
     ok(srv.drops === 0, 'background readings never click Drop', srv.drops);
 

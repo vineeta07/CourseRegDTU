@@ -25,7 +25,7 @@ document.addEventListener('DOMContentLoaded', () => {
       id, root, running: false,
       name: $('.account-name'), removeBtn: $('.remove-account'),
       courseList: $('.course-list'), addBtn: $('.add-course'), clearBtn: $('.clear-courses'),
-      startBtn: $('.start-btn'), stopBtn: $('.stop-btn'), refresh: $('.refresh-select'),
+      startBtn: $('.start-btn'), stopBtn: $('.stop-btn'),
       status: $('.monitor-status'), heartbeat: $('.monitor-heartbeat'),
       log: $('.monitor-log'), stateList: $('.monitor-state-list'),
     };
@@ -140,7 +140,6 @@ document.addEventListener('DOMContentLoaded', () => {
     p.addBtn.disabled = running;
     p.clearBtn.disabled = running;
     p.name.disabled = running;
-    p.refresh.disabled = running;
     p.courseList.querySelectorAll('input, .remove-course').forEach(el => { el.disabled = running; });
     renumber(p); // also locks/unlocks the ↑ buttons
     p.root.classList.toggle('running', running);
@@ -154,7 +153,7 @@ document.addEventListener('DOMContentLoaded', () => {
   async function start(p) {
     const entries = getEntries(p);
     if (!entries.length) { setStatus(p, 'Add at least one course code first.', 'warn'); return; }
-    const r = await window.electronAPI.startMonitor({ accountId: p.id, label: label(p), entries, refreshSec: Number(p.refresh.value) || 0 });
+    const r = await window.electronAPI.startMonitor({ accountId: p.id, label: label(p), entries });
     if (r && r.success) {
       setRunning(p, true);
       setStatus(p, `Watching ${entries.length} course(s). Log in as "${label(p)}" in the portal window titled "${label(p)}".`);

@@ -47,15 +47,15 @@ const PAGE_MESSAGES_SCRIPT = `(function(){
     var t=String(e.textContent||'').replace(/\\s+/g,' ').trim();if(t&&t.length<200&&out.indexOf(t)<0)out.push(t);}
   return out.join(' / ').slice(0,250);})()`;
 
-// The selected interval reloads a separate hidden page; the visible portal
-// stays untouched so its loading indicator and registration view remain stable.
-const REFRESH_MIN_SEC = 1, REFRESH_MAX_SEC = 300;
+// Keep the authenticated background reader checking at the fastest supported interval.
+const BACKGROUND_REFRESH_MS = 1000;
 const CLICK_QUIET_MS = 5000;      // no reload this soon after a Register click
 const INPUT_QUIET_MS = 5000;      // ...or after you typed in the portal
 const RESTORE_WINDOW_MS = 15000;  // how long to keep re-opening sections after a reload
 const BACKGROUND_CLICK_WAIT_MS = 3000;
 const BACKGROUND_PENDING_WAIT_MS = 15000;
 const BACKGROUND_REGISTER_HOLD_MS = 15000;
+const MAX_VISIBLE_REFRESH_RETRIES = 6;
 // Before a reload: remember which sections are open (their label) and the scroll.
 const CAPTURE_VIEW_SCRIPT = `(function(){
   function lab(e){return String(e.textContent||'').replace(/\\s+/g,' ').trim().slice(0,80);}
@@ -64,6 +64,21 @@ const CAPTURE_VIEW_SCRIPT = `(function(){
   var ds=document.querySelectorAll('details[open]>summary');
   for(var j=0;j<ds.length;j++){var s=lab(ds[j]);if(s&&!bad.test(s)&&out.indexOf('details:'+s)<0)out.push('details:'+s);}
   return {labels:out,y:window.scrollY||0};})()`;
+const EXPAND_BACKGROUND_SECTIONS_SCRIPT = `(function(){
+  function label(e){return String(e.textContent||'').replace(/\\s+/g,' ').trim().slice(0,100);}
+  var opened=0, controls=document.querySelectorAll('[aria-expanded="false"]');
+  for(var i=0;i<controls.length;i++){
+    var text=label(controls[i]);
+    if(!/slot\\s*e\\d+/i.test(text)&&!/^e\\d+\\b/i.test(text))continue;
+    controls[i].click();opened++;
+  }
+  var summaries=document.querySelectorAll('details:not([open])>summary');
+  for(var j=0;j<summaries.length;j++){
+    if(!/slot\\s*e\\d+/i.test(label(summaries[j]))&&!/^e\\d+\\b/i.test(label(summaries[j])))continue;
+    summaries[j].parentNode.open=true;opened++;
+  }
+  return opened;
+})()`;
 // After a reload: re-open those sections (same label only). Returns how many are still missing.
 function restoreViewScript(labels, y) {
   return `(function(labels,y){
@@ -122,6 +137,7 @@ function newAccount(id) {
     backgroundReloadLogged: false,
     backgroundClickAt: new Map(),
     backgroundRegisteredAt: new Map(),
+    backgroundRegisteredCodes: new Set(),
     timer: null,
     monitor: null,          // monitor.js state machine
     fails: 0,
@@ -444,6 +460,17 @@ function backgroundStateFor(acc, readings) {
   return state;
 }
 
+async function expandBackgroundCourseSections(acc, wc) {
+  try {
+    const opened = await wc.executeJavaScript(EXPAND_BACKGROUND_SECTIONS_SCRIPT, true);
+    if (opened) refreshDebug(acc, 'background course sections expanded', { count: opened });
+    return opened;
+  } catch (e) {
+    refreshDebug(acc, 'background course section expansion failed', { errorName: e && e.name || 'Error' });
+    return 0;
+  }
+}
+
 function backgroundClickActive(acc, code, now = Date.now()) {
   const action = acc.backgroundClickAt.get(code);
   if (!action) return false;
@@ -459,6 +486,57 @@ function backgroundRegistrationHeld(acc, code, now = Date.now()) {
   if (now - at < BACKGROUND_REGISTER_HOLD_MS) return true;
   acc.backgroundRegisteredAt.delete(code);
   return false;
+}
+
+async function updateVisiblePortalAfterRegistration(acc, code, retry = 0) {
+  const wc = liveWebContents(acc);
+  if (!wc || !isCoursePage(wc.getURL())) {
+    monitorStatus(acc, 'warn', `${code}: registered in background; visible portal is not on Course Registration`);
+    return;
+  }
+  const inputQuietFor = Date.now() - acc.lastInputAt;
+  if (inputQuietFor < INPUT_QUIET_MS) {
+    if (retry >= MAX_VISIBLE_REFRESH_RETRIES) {
+      monitorStatus(acc, 'warn', `${code}: registration confirmed, but portal input is active; stopped refresh retries`);
+      return;
+    }
+    setTimeout(() => {
+      if (acc.timer) updateVisiblePortalAfterRegistration(acc, code, retry + 1);
+    }, INPUT_QUIET_MS - inputQuietFor);
+    return;
+  }
+  if (wc.isLoading()) {
+    if (retry >= MAX_VISIBLE_REFRESH_RETRIES) {
+      monitorStatus(acc, 'warn', `${code}: registration confirmed, but visible portal is still loading; stopped refresh retries`);
+      return;
+    }
+    setTimeout(() => {
+      if (acc.timer) updateVisiblePortalAfterRegistration(acc, code, retry + 1);
+    }, 500);
+    return;
+  }
+  try {
+    const readings = await wc.executeJavaScript(acc.reader, true);
+    const visibleReading = (readings || []).find(r => r && r.code === code);
+    if (visibleReading && visibleReading.added) {
+      monitorStatus(acc, 'good', `${code}: registered; visible portal already reflects it`);
+      return;
+    }
+    const view = await wc.executeJavaScript(CAPTURE_VIEW_SCRIPT, true);
+    acc.restore = {
+      labels: view && Array.isArray(view.labels) ? view.labels : [],
+      y: view && Number(view.y) || 0,
+      until: Date.now() + RESTORE_WINDOW_MS,
+      seenAt: 0,
+    };
+    acc.autoReloadAt = Date.now();
+    refreshDebug(acc, 'visible reload after background registration', { course: code });
+    monitorStatus(acc, 'info', `${code}: registered; refreshing visible portal to show the change`);
+    wc.reload();
+  } catch (e) {
+    refreshDebug(acc, 'visible reload after registration failed', { errorName: e && e.name || 'Error' });
+    monitorStatus(acc, 'warn', `${code}: registered, but visible portal could not be refreshed`);
+  }
 }
 
 async function expandBackgroundSlot(acc, wc, slot) {
@@ -546,6 +624,8 @@ async function readBackgroundPage(acc) {
   }
   acc.backgroundReadSessionId = sessionId;
   try {
+    const expanded = await expandBackgroundCourseSections(acc, wc);
+    if (expanded) await new Promise(resolve => setTimeout(resolve, 250));
     const readings = await wc.executeJavaScript(acc.reader, true);
     if (!acc.timer || acc.sessionId !== sessionId || acc.backgroundWin === null) return;
     const found = (readings || []).filter(r => r && r.found).length;
@@ -588,8 +668,15 @@ async function registerBackgroundAvailability(acc, readings, wc) {
       await pauseVisibleFastWatcher(acc);
       if (acc.clickedCodes.delete(code)) monitorStatus(acc, 'good', `${code}: ADDED ✓`);
       acc.addAttempts.delete(code);
+      if (!acc.backgroundRegisteredCodes.has(code)) {
+        acc.backgroundRegisteredCodes.add(code);
+        await updateVisiblePortalAfterRegistration(acc, code);
+      }
       continue;
     }
+    // Keep confirmed registration sticky through missing/ambiguous row reads.
+    // Reset only when the portal explicitly shows the course is open again.
+    if (reading.full || classify(reading) === 'available') acc.backgroundRegisteredCodes.delete(code);
     if (reading.full) {
       acc.addAttempts.delete(code);
       acc.backgroundClickAt.delete(code);
@@ -700,6 +787,7 @@ function stopBackgroundMonitor(acc) {
   acc.backgroundReadSessionId = 0;
   acc.backgroundClickAt.clear();
   acc.backgroundRegisteredAt.clear();
+  acc.backgroundRegisteredCodes.clear();
   const background = acc.backgroundWin;
   acc.backgroundWin = null;
   if (background && !background.isDestroyed()) background.destroy();
@@ -879,14 +967,14 @@ async function monitorTick(acc) {
   }
 }
 
-// Keep the visible portal page static. Fresh dashboard readings come from the
-// separate authenticated background window.
+// The visible portal stays static during checks; the hidden page refreshes it
+// only after confirming a registration.
 async function maybeRefresh(acc, readings, found) {
   if (!acc.debugMaybeRefreshReached) {
-    refreshDebug(acc, 'maybeRefresh reached', { found, total: acc.codes.length, refreshMs: acc.refreshMs });
+    refreshDebug(acc, 'maybeRefresh reached', { found, total: acc.codes.length, refreshMs: BACKGROUND_REFRESH_MS });
     acc.debugMaybeRefreshReached = true;
   }
-  const reason = acc.refreshMs ? 'visible-page-kept-static-background-check-enabled' : 'refresh-disabled';
+  const reason = 'visible-page-kept-static-until-registration-confirmed';
   if (acc.debugLastRefreshSkip !== reason) {
     refreshDebug(acc, 'refresh skipped', { reason });
     acc.debugLastRefreshSkip = reason;
@@ -942,8 +1030,7 @@ ipcMain.handle('start-monitor', async (event, data) => {
   acc.debugReaderFound = null;
   acc.debugMaybeRefreshReached = false;
   acc.debugLastRefreshSkip = null;
-  const sec = Number(data && data.refreshSec) || 0;
-  acc.refreshMs = sec > 0 ? Math.min(REFRESH_MAX_SEC, Math.max(REFRESH_MIN_SEC, sec)) * 1000 : 0;
+  acc.refreshMs = BACKGROUND_REFRESH_MS;
   acc.lastReloadAt = Date.now();
   acc.autoReloadAt = 0;
   acc.restore = null;
@@ -953,6 +1040,7 @@ ipcMain.handle('start-monitor', async (event, data) => {
   acc.backgroundReloadLogged = false;
   acc.backgroundClickAt = new Map();
   acc.backgroundRegisteredAt = new Map();
+  acc.backgroundRegisteredCodes = new Set();
 
   // Open a real browser window and let the USER log in and pass any security
   // check themselves.
@@ -967,7 +1055,7 @@ ipcMain.handle('start-monitor', async (event, data) => {
 
   acc.timer = setInterval(() => monitorTick(acc), MONITOR_INTERVAL_MS);
   if (acc.refreshMs) createBackgroundMonitorWindow(acc);
-  monitorStatus(acc, 'info', `Watching ${codes.join(', ')}` + (acc.refreshMs ? ` - background check every ${acc.refreshMs / 1000} s` : ' - background check off'));
+  monitorStatus(acc, 'info', `Watching ${codes.join(', ')} - live background check every ${BACKGROUND_REFRESH_MS / 1000} s`);
   // Two logins on the same course race each other for the same seat.
   for (const other of accounts.values()) {
     if (other === acc || !other.timer) continue;

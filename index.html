@@ -22,9 +22,10 @@
         name) and go to <b>Course Registration</b>.
       </p>
       <p class="hint">
-        The portal page is refreshed on a timer so new seats show up. The moment a
-        listed course has a seat, its <b>Register</b> button is clicked. Only the
-        courses listed for that login are touched. <b>Drop</b> is never clicked.
+        A background portal checks for seat changes every second. When a
+        registration is confirmed, the visible portal refreshes to show it. The
+        moment a listed course has a seat, its <b>Register</b> button is clicked.
+        Only listed courses are touched. <b>Drop</b> is never clicked.
       </p>
       <p class="hint">
         Keep the portal window open (covered is fine, not minimised). Keep the laptop awake.
@@ -45,15 +46,6 @@
       <button class="small-btn add-course" type="button">Add course</button>
       <button class="small-btn clear-courses" type="button">Clear all courses</button>
       <div class="automation-controls" style="margin-top:12px;">
-        <label class="refresh-label">Check latest in background every
-          <select class="refresh-select" aria-label="Check latest in background every">
-            <option value="1" selected>1 s</option>
-            <option value="15">15 s</option>
-            <option value="30">30 s</option>
-            <option value="60">60 s</option>
-            <option value="0">Off</option>
-          </select>
-        </label>
         <button class="start-btn" type="button">Start Monitoring</button>
         <button class="stop-btn hidden" type="button">Stop Monitoring</button>
       </div>
